@@ -32,6 +32,10 @@ use pretty_assertions::assert_eq;
  * have the same error code (see `ERR_peek_error`).
  */
 
+// Constrain one client and one server fixture so both libraries must report
+// the same negotiated group NID. Other handshakes exercise their defaults.
+const FIXED_GROUP: &str = "P-384";
+
 #[test]
 #[ignore]
 fn client_unauthenticated() {
@@ -66,14 +70,14 @@ fn client_unauthenticated() {
         .args(["target/client", "localhost", &port_str, "insecure"])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     let rustls_insecure_output = Command::new("tests/maybe-valgrind.sh")
         .args(["target/client", "localhost", &port_str, "insecure"])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     assert_eq!(openssl_insecure_output, rustls_insecure_output);
@@ -89,7 +93,7 @@ fn client_unauthenticated() {
         ])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     let rustls_secure_output = Command::new("tests/maybe-valgrind.sh")
@@ -101,7 +105,7 @@ fn client_unauthenticated() {
         ])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     assert_eq!(openssl_secure_output, rustls_secure_output);
@@ -119,7 +123,7 @@ fn client_unauthenticated() {
         ])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     let rustls_offered_output = Command::new("tests/maybe-valgrind.sh")
@@ -133,7 +137,7 @@ fn client_unauthenticated() {
         ])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     assert_eq!(openssl_offered_output, rustls_offered_output);
@@ -148,6 +152,8 @@ fn client_auth() {
         Command::new("openssl")
             .args([
                 "s_server",
+                "-groups",
+                FIXED_GROUP,
                 "-cert",
                 "test-ca/rsa/end.cert",
                 "-cert_chain",
@@ -242,7 +248,7 @@ fn client_real_world() {
         .args(["target/client", "jbp.io", "443", "default"])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
 
     let rustls_output = Command::new("tests/maybe-valgrind.sh")
@@ -250,13 +256,8 @@ fn client_real_world() {
         .args(["target/client", "jbp.io", "443", "default"])
         .stdout(Stdio::piped())
         .output()
-        .map(print_output)
+        .map(output_with_default_groups)
         .unwrap();
-
-    let openssl_output = openssl_output
-        .replace_stdout_line("negotiated group NID: ", "negotiated group NID: <varies>");
-    let rustls_output = rustls_output
-        .replace_stdout_line("negotiated group NID: ", "negotiated group NID: <varies>");
 
     assert_eq!(openssl_output, rustls_output);
 }
@@ -332,6 +333,8 @@ fn server() {
             .env("LD_LIBRARY_PATH", "")
             .args([
                 "-v",
+                "--curves",
+                FIXED_GROUP,
                 "--header",
                 "Host: localhost",
                 "--cacert",
@@ -465,7 +468,7 @@ fn server_with_key_algorithm(key_type: &str, sig_algs: &str, version_flag: &str)
     let port = wait_for_port_announcement(&mut openssl_server, "openssl server");
     connect(port, key_type, sig_algs, version_flag);
 
-    let openssl_output = print_output(openssl_server.wait_with_timeout());
+    let openssl_output = output_with_default_groups(openssl_server.wait_with_timeout());
 
     let mut rustls_server = KillOnDrop(Some(
         Command::new("tests/maybe-valgrind.sh")
@@ -484,7 +487,7 @@ fn server_with_key_algorithm(key_type: &str, sig_algs: &str, version_flag: &str)
     let port = wait_for_port_announcement(&mut rustls_server, "rustls server");
     connect(port, key_type, sig_algs, version_flag);
 
-    let rustls_output = print_output(rustls_server.wait_with_timeout());
+    let rustls_output = output_with_default_groups(rustls_server.wait_with_timeout());
     assert_eq!(openssl_output, rustls_output);
 }
 
@@ -932,27 +935,24 @@ fn print_output(out: Output) -> PrettyOutput {
     p
 }
 
+// With default groups the two handshakes may negotiate different groups.
+fn output_with_default_groups(out: Output) -> PrettyOutput {
+    let mut output = print_output(out);
+    let stdout = std::str::from_utf8(&output.0.stdout).unwrap();
+    let (before, group_and_rest) = stdout
+        .split_once("negotiated group NID: ")
+        .expect("handshake should report the negotiated group");
+    let (nid, after) = group_and_rest.split_once('\n').unwrap();
+    assert!(
+        nid.parse::<i32>().unwrap() > 0,
+        "invalid negotiated group NID: {nid}"
+    );
+    output.0.stdout = format!("{before}negotiated group NID: <varies>\n{after}").into_bytes();
+    output
+}
+
 #[derive(PartialEq)]
 struct PrettyOutput(Output);
-
-impl PrettyOutput {
-    fn replace_stdout_line(mut self, prefix: &str, replace_with: &str) -> Self {
-        let mut out = String::new();
-        for line in String::from_utf8(self.0.stdout)
-            .expect("stdout should be valid utf8")
-            .lines()
-        {
-            match line.starts_with(prefix) {
-                true => out.push_str(replace_with),
-                false => out.push_str(line),
-            }
-            out.push('\n');
-        }
-
-        self.0.stdout = out.into_bytes();
-        self
-    }
-}
 
 impl fmt::Debug for PrettyOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
